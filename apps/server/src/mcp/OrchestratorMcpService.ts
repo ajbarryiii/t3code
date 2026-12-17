@@ -330,6 +330,9 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+const BOUND_TARGET_REFUSAL =
+  "`target` sets the model for runs that start a new thread. This task's runs post in its bound thread, which uses that thread's model. Set bindToCurrentThread: false to choose one.";
+
 function scheduledTaskSummary(task: ScheduledTask, mayRun: boolean): OrchestratorMcpScheduledTask {
   return {
     scheduledTaskId: task.id,
@@ -341,6 +344,14 @@ function scheduledTaskSummary(task: ScheduledTask, mayRun: boolean): Orchestrato
     freshSession: scheduledTaskThreadMode(task) === "fresh_session",
     // A fresh-session or new-thread task always queues; the stored mode returns with `continue`.
     sendMode: scheduledTaskEffectiveSendMode(task),
+    // A bound run follows its thread's current model, not the stored selection.
+    ...(task.threadId !== null
+      ? {}
+      : {
+          providerInstanceId: task.modelSelection.instanceId,
+          model: task.modelSelection.model,
+          options: task.modelSelection.options ?? [],
+        }),
     schedule: task.schedule,
     nextRunAt: task.nextRunAt,
     lastRunStatus:
@@ -1974,7 +1985,12 @@ const make = Effect.gen(function* () {
   });
 
   const resolveTarget = Effect.fn("OrchestratorMcpService.resolveTarget")(function* (input: {
-    readonly parent: Pick<OrchestrationV2ThreadProjection, "thread">;
+    readonly parent: {
+      readonly thread: Pick<
+        OrchestrationV2ThreadProjection["thread"],
+        "modelSelection" | "projectId" | "runtimeMode"
+      >;
+    };
     readonly target: OrchestratorMcpTarget | undefined;
     readonly providers: ReadonlyArray<ServerProvider>;
     /** Receipt replays bypass current settings because they start no work. Dispatch must reuse the checked command ID. */
@@ -2134,6 +2150,46 @@ const make = Effect.gen(function* () {
     return {
       modelSelection: { instanceId, model, ...(options === undefined ? {} : { options }) },
       supportedRuntimeModes: provider.supportedRuntimeModes,
+    };
+  });
+
+  const resolveScheduledTaskSelection = Effect.fn(
+    "OrchestratorMcpService.resolveScheduledTaskSelection",
+  )(function* (
+    project: Effect.Success<ReturnType<typeof requireProject>>,
+    inherited: ModelSelection | null,
+    target: OrchestratorMcpScheduleTaskInput["target"],
+    runtimeMode: RuntimeMode,
+  ) {
+    const { providerInstanceId, model } = target ?? {};
+    const modelSelection =
+      inherited ??
+      (providerInstanceId !== undefined && model !== undefined
+        ? { instanceId: providerInstanceId, model }
+        : yield* projectDefaultModelSelection(project));
+    if (target === undefined) return { modelSelection, runtimeMode };
+    const resolved = yield* resolveTargetRechecking({
+      parent: { thread: { modelSelection, projectId: project.id, runtimeMode } },
+      target,
+      providers: yield* loadProviders,
+      cwd: project.workspaceRoot,
+    });
+    const { instanceId } = resolved.modelSelection;
+    // Launch refuses it, so the task would save and then fail every run.
+    if (
+      !(yield* threadManagement.isProviderInstanceEnabledForProject({
+        projectId: project.id,
+        instanceId,
+      }))
+    ) {
+      return yield* failure(
+        "provider_unavailable",
+        `Provider instance ${instanceId} is disabled for this project.`,
+      );
+    }
+    return {
+      modelSelection: resolved.modelSelection,
+      runtimeMode: yield* resolveRuntimeMode(runtimeMode, undefined, resolved),
     };
   });
 
@@ -2775,8 +2831,15 @@ const make = Effect.gen(function* () {
             : "bindToCurrentThread binds to this thread, which belongs to a different project.",
         );
       }
-      const modelSelection =
-        parent?.thread.modelSelection ?? (yield* projectDefaultModelSelection(project));
+      if (input.target !== undefined && bindToCurrentThread) {
+        return yield* failure("invalid_request", BOUND_TARGET_REFUSAL);
+      }
+      const { modelSelection, runtimeMode } = yield* resolveScheduledTaskSelection(
+        project,
+        parent?.thread.modelSelection ?? null,
+        input.target,
+        limits.runtimeMode,
+      );
       const derivedTitle = promptTitle(input.prompt);
       const title =
         firstLineTitle(input.title) ?? (derivedTitle.length > 0 ? derivedTitle : "Scheduled task");
@@ -2804,7 +2867,7 @@ const make = Effect.gen(function* () {
             : "new_thread",
         workspaceStrategy: yield* scheduledTaskWorkspaceStrategy(bindToCurrentThread, projectId),
         modelSelection,
-        runtimeMode: limits.runtimeMode,
+        runtimeMode,
         interactionMode: limits.interactionMode,
         ...(input.sendMode === undefined ? {} : { sendMode: input.sendMode }),
         createdBy: "agent",
@@ -2895,6 +2958,9 @@ const make = Effect.gen(function* () {
             : input.bindToCurrentThread && parent !== undefined
               ? parent.thread.id
               : null;
+        if (input.target !== undefined && threadId !== null) {
+          return yield* failure("invalid_request", BOUND_TARGET_REFUSAL);
+        }
         // Reset the workspace only when the binding flips, so unbinding cannot leave runs in the shared checkout.
         const workspaceStrategy =
           (threadId === null) === (existing.threadId === null)
@@ -2924,8 +2990,14 @@ const make = Effect.gen(function* () {
           workspaceStrategy,
           // Omitted keeps the stored mode, which may be one only Settings offers.
           ...(input.sendMode === undefined ? {} : { sendMode: input.sendMode }),
-          modelSelection: existing.modelSelection,
-          runtimeMode: existing.runtimeMode,
+          ...(input.target === undefined
+            ? { modelSelection: existing.modelSelection, runtimeMode: existing.runtimeMode }
+            : yield* resolveScheduledTaskSelection(
+                yield* requireProject(existing.projectId),
+                existing.modelSelection,
+                input.target,
+                existing.runtimeMode,
+              )),
           interactionMode: existing.interactionMode,
           createdBy: existing.createdBy,
           creationSource: existing.creationSource,
