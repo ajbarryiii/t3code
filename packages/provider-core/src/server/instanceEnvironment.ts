@@ -43,8 +43,10 @@ export const mergeProviderInstanceEnvironment = Effect.fn(function* (
   environment: ProviderInstanceEnvironment | undefined,
   baseEnv: NodeJS.ProcessEnv = process.env,
 ) {
-  // Commands the agent runs inherit this env; the AppImage mount's libraries would shadow the system's.
-  const hostEnv = stripAppImageRuntimeEnv(baseEnv);
+  // Commands the agent runs inherit this env; the AppImage mount's libraries would shadow the system's,
+  // and the desktop's ELECTRON_RUN_AS_NODE would make Electron apps they start run as Node and exit.
+  // Undefined, not omitted, so a spawn that extends process.env does not put it back.
+  const hostEnv = { ...stripAppImageRuntimeEnv(baseEnv), ELECTRON_RUN_AS_NODE: undefined };
   if (!environment || environment.length === 0) {
     return hostEnv;
   }
